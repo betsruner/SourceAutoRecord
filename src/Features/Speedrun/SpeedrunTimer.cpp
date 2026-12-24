@@ -63,9 +63,9 @@ enum class TimerAction {
 
 struct TimerInterface {
 	char start[16];
-	int total;
+	volatile int total;
 	float ipt;
-	TimerAction action;
+	volatile TimerAction action;
 	char end[14];
 
 	TimerInterface();
@@ -147,7 +147,9 @@ ON_INIT {
 
 static std::chrono::time_point<std::chrono::steady_clock> g_actionResetTime;
 
-static void setTimerAction(TimerAction action) {
+static void setTimerAction(TimerAction action, int total) {
+	// External timers poll these fields independently. Publish the ticks before the action.
+	g_timerInterface->total = total;
 	g_timerInterface->action = action;
 	g_actionResetTime = NOW_STEADY() + std::chrono::milliseconds(50);  // Bit of a hack - should be enough time for timers to pick up on it
 }
@@ -424,16 +426,18 @@ int SpeedrunTimer::GetSplitTicks() {
 	return ticks;
 }
 
-int SpeedrunTimer::GetTotalTicks() {
+static int getCompletedTicks() {
 	int ticks = 0;
 
-	for (SplitInfo split : g_speedrun.splits) {
+	for (const auto &split : g_speedrun.splits) {
 		ticks += split.ticks;
 	}
 
-	ticks += SpeedrunTimer::GetSplitTicks();
-
 	return ticks;
+}
+
+int SpeedrunTimer::GetTotalTicks() {
+	return getCompletedTicks() + SpeedrunTimer::GetSplitTicks();
 }
 
 // }}}
@@ -554,8 +558,6 @@ void SpeedrunTimer::Start() {
 
 	SpeedrunTimer::Reset(false);
 
-	setTimerAction(wasRunning ? TimerAction::RESTART : recover ? TimerAction::NONE : TimerAction::START);
-
 	std::string map = getEffectiveMapName();
 
 	g_speedrun.isRunning = true;
@@ -565,6 +567,8 @@ void SpeedrunTimer::Start() {
 	g_speedrun.recovery = -1;
 	g_speedrun.lastMap = map;
 	g_speedrun.visitedMaps.push_back(map);
+
+	setTimerAction(wasRunning ? TimerAction::RESTART : recover ? TimerAction::NONE : TimerAction::START, g_speedrun.saved);
 
 	// Generate unique speedrun ID. ed25519 seeds are 32 bytes; create_seed
 	// must not write directly into our 16-byte buffer. Generate into a
@@ -714,9 +718,8 @@ void SpeedrunTimer::Stop(std::string segName) {
 
 	g_runs.push_back(g_activeRun);
 
-	setTimerAction(TimerAction::END);
-
 	g_speedrun.isRunning = false;
+	setTimerAction(TimerAction::END, total);
 
 	sendCoopPacket(PacketType::STOP, &segName);
 
@@ -821,7 +824,10 @@ void SpeedrunTimer::Split(bool newSplit, std::string segName, bool requested) {
 	}
 
 	if (newSplit) {
-		setTimerAction(TimerAction::SPLIT);
+		// Stop records its final split internally and publishes END itself.
+		if (requested) {
+			setTimerAction(TimerAction::SPLIT, getCompletedTicks());
+		}
 		float totalTime = SpeedrunTimer::GetTotalTicks() * engine->GetIPT();
 		float splitTime = g_speedrun.splits.back().ticks * engine->GetIPT();
 
@@ -878,7 +884,7 @@ void SpeedrunTimer::Reset(bool requested) {
 
 	if (requested) {
 		sendCoopPacket(PacketType::RESET);
-		setTimerAction(TimerAction::RESET);
+		setTimerAction(TimerAction::RESET, SpeedrunTimer::GetOffsetTicks());
 		console->Print("Ready for new speedrun!\n");
 	}
 }
